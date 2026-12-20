@@ -1,0 +1,67 @@
+name: Render THE RED CARD
+
+# Upload red_card_short.zip to the repo (this file goes in .github/workflows/render.yml). Every push of the zip starts the render,
+# or press "Run workflow" in the Actions tab. The finished video appears at the bottom of the run page under Artifacts: red_card_mp4.
+on:
+  push:
+    paths: ['red_card_short.zip']
+  workflow_dispatch:
+
+env:
+  VIDEO: 05_red_card
+  TOTAL_FRAMES: 2006      # 66.86 s x 30 fps
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]     # 8 slices rendered in parallel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Chrome system libraries
+        run: sudo apt-get update && sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libasound2t64 libxrandr2 libxkbcommon-dev libxfixes3 libxcomposite1 libxdamage1 libgbm-dev libcups2 libatk-bridge2.0-0 ffmpeg
+      - name: Unpack + install
+        run: |
+          unzip -q red_card_short.zip
+          cd red_card_short && npm ci
+      - name: Checks
+        working-directory: red_card_short
+        run: npm run gates
+      - name: Render slice ${{ matrix.part }}
+        working-directory: red_card_short
+        run: |
+          N=8; PER=$(( (TOTAL_FRAMES + N - 1) / N )); A=$(( ${{ matrix.part }} * PER )); B=$(( A + PER - 1 )); [ $B -ge $TOTAL_FRAMES ] && B=$(( TOTAL_FRAMES - 1 ))
+          echo "frames $A-$B"
+          npx remotion render src/index.ts Preview out/part_${{ matrix.part }}.mp4 --frames=$A-$B --muted --gl=swangle --concurrency=4 --timeout=300000 --codec=h264 --crf=18
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part_${{ matrix.part }}
+          path: red_card_short/out/part_${{ matrix.part }}.mp4
+          retention-days: 3
+
+  join:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/download-artifact@v4
+        with: {path: parts}
+      - name: Join slices + mix voice and sound bed
+        run: |
+          unzip -q red_card_short.zip 'red_card_short/public/redcard/*'
+          for i in 0 1 2 3 4 5 6 7; do echo "file 'parts/part_$i/part_$i.mp4'" >> list.txt; done
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy video_only.mp4
+          ffmpeg -y -i video_only.mp4 -i red_card_short/public/redcard/voice.wav -i red_card_short/public/redcard/bed.wav \
+            -filter_complex "[1:a]aformat=channel_layouts=stereo[v];[2:a]aformat=channel_layouts=stereo[b];[v][b]amix=inputs=2:normalize=0,alimiter=limit=0.95[a]" \
+            -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 192k -shortest the_red_card.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: red_card_mp4
+          path: the_red_card.mp4
+          retention-days: 14
